@@ -61,6 +61,7 @@ struct DeviceContext {
     bool valid = true;
 
     bool support_float64 = false;
+    bool support_sparse = false; // sparse residency buffers, bindable on the compute queue
     bool support_int64 = false;
     bool support_float16 = false;
     bool support_bfloat16 = false;

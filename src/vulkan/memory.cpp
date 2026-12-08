@@ -60,6 +60,91 @@ VkResult VulkanBuffer::createBuffer(size_t size, MemoryUsage usage)
     return result;
 }
 
+VkResult VulkanBuffer::createSparse(size_t size)
+{
+    if (!owner_->support_sparse) return VK_ERROR_FEATURE_NOT_PRESENT;
+    VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bufferInfo.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+    bufferInfo.size = size;
+    bufferInfo.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                       VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkResult result = owner_->device_table.vkCreateBuffer(owner_->device, &bufferInfo, nullptr, &buffer_);
+    if (result != VK_SUCCESS) { buffer_ = VK_NULL_HANDLE; return result; }
+    VkMemoryRequirements requirements{};
+    owner_->device_table.vkGetBufferMemoryRequirements(owner_->device, buffer_, &requirements);
+    granularity_ = requirements.alignment;
+    sparseTypeBits_ = requirements.memoryTypeBits;
+    size_ = size;
+    usage_ = MemoryUsage::DEVICE_ONLY;
+    sparse_ = true;
+    VkBufferDeviceAddressInfo bdaInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    bdaInfo.buffer = buffer_;
+    bufferAddress_ = owner_->device_table.vkGetBufferDeviceAddress(owner_->device, &bdaInfo);
+    return VK_SUCCESS;
+}
+
+VkResult VulkanBuffer::bindSparse(const VkSparseMemoryBind* binds, uint32_t count)
+{
+    // pending work may use the old mapping: finish it, then bind on the same queue and wait
+    owner_->flush();
+    VkSparseBufferMemoryBindInfo bufferBind{buffer_, count, binds};
+    VkBindSparseInfo info{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+    info.bufferBindCount = 1;
+    info.pBufferBinds = &bufferBind;
+    VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence;
+    VkResult result = owner_->device_table.vkCreateFence(owner_->device, &fenceInfo, nullptr, &fence);
+    if (result != VK_SUCCESS) return result;
+    result = owner_->device_table.vkQueueBindSparse(owner_->computeQueue, 1, &info, fence);
+    if (result == VK_SUCCESS) result = owner_->device_table.vkWaitForFences(owner_->device, 1, &fence, VK_TRUE, UINT64_MAX);
+    owner_->device_table.vkDestroyFence(owner_->device, fence, nullptr);
+    return result;
+}
+
+VkResult VulkanBuffer::bindPages(uint64_t offset, uint64_t size)
+{
+    if (!sparse_ || offset % granularity_ || size == 0 || offset + size > size_) return VK_ERROR_VALIDATION_FAILED_EXT;
+    size = (size + granularity_ - 1) / granularity_ * granularity_;
+    auto next = pages_.lower_bound(offset);
+    if ((next != pages_.end() && next->first < offset + size) ||
+        (next != pages_.begin() && std::prev(next)->first + std::prev(next)->second.first > offset)) return VK_ERROR_VALIDATION_FAILED_EXT;
+    VkMemoryRequirements requirements{size, granularity_, sparseTypeBits_};
+    VmaAllocationCreateInfo create{};
+    create.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    VmaAllocation allocation;
+    VmaAllocationInfo info;
+    VkResult result = vmaAllocateMemory(owner_->allocator, &requirements, &create, &allocation, &info);
+    if (result != VK_SUCCESS) return result;
+    VkSparseMemoryBind bind{offset, size, info.deviceMemory, info.offset, 0};
+    result = bindSparse(&bind, 1);
+    if (result != VK_SUCCESS) { vmaFreeMemory(owner_->allocator, allocation); return result; }
+    pages_[offset] = {size, allocation};
+    return VK_SUCCESS;
+}
+
+VkResult VulkanBuffer::unbindPages(uint64_t offset, uint64_t size)
+{
+    // unbinds every bound range inside [offset, offset + size)
+    std::vector<VkSparseMemoryBind> binds;
+    std::vector<VmaAllocation> freed;
+    for (auto it = pages_.lower_bound(offset); it != pages_.end() && it->first + it->second.first <= offset + size;) {
+        binds.push_back({it->first, it->second.first, VK_NULL_HANDLE, 0, 0});
+        freed.push_back(it->second.second);
+        it = pages_.erase(it);
+    }
+    if (binds.empty()) return VK_SUCCESS;
+    VkResult result = bindSparse(binds.data(), static_cast<uint32_t>(binds.size()));
+    for (VmaAllocation allocation : freed) vmaFreeMemory(owner_->allocator, allocation);
+    return result;
+}
+
+size_t VulkanBuffer::residentBytes() const
+{
+    size_t total = 0;
+    for (const auto& page : pages_) total += page.second.first;
+    return total;
+}
+
 VkResult VulkanBuffer::importHostPointer(void* ptr, size_t count)
 {
     // imports the aligned pages around [ptr, ptr + count); ptr is hostOffset_ bytes into them
@@ -147,6 +232,15 @@ VkResult VulkanBuffer::importHostPointer(void* ptr, size_t count)
 void VulkanBuffer::release()
 {
     if (buffer_ == VK_NULL_HANDLE) return;
+    if (sparse_)
+    {
+        owner_->flush();
+        owner_->device_table.vkDestroyBuffer(owner_->device, buffer_, nullptr);
+        for (auto& page : pages_) vmaFreeMemory(owner_->allocator, page.second.second);
+        pages_.clear();
+        buffer_ = VK_NULL_HANDLE;
+        return;
+    }
     if (imported_) 
     {
         owner_->device_table.vkDestroyBuffer(owner_->device, buffer_, nullptr);
@@ -166,7 +260,7 @@ void VulkanBuffer::release()
 VulkanBuffer::~VulkanBuffer()
 {
     if (buffer_ == VK_NULL_HANDLE) return;
-    owner_->untrackBuffer(this);
+    if (!sparse_) owner_->untrackBuffer(this);
     release();
 }
 

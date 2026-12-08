@@ -519,6 +519,16 @@ void VulkanContext::createDeviceWithExtensions()
         enable10.shaderFloat64 = supportedFeatures2.features.shaderFloat64;
         enable10.shaderInt64 = supportedFeatures2.features.shaderInt64;
         enable10.shaderInt16 = supportedFeatures2.features.shaderInt16;
+        // sparse buffers: a reserved range of device addresses with memory bound page by page, on the compute queue
+        {
+            uint32_t familyCount = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(device->physicalDevice, &familyCount, nullptr);
+            std::vector<VkQueueFamilyProperties> families(familyCount);
+            vkGetPhysicalDeviceQueueFamilyProperties(device->physicalDevice, &familyCount, families.data());
+            device->support_sparse = supportedFeatures2.features.sparseBinding && supportedFeatures2.features.sparseResidencyBuffer &&
+                                     (families[device->computeQueueFamily].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
+            enable10.sparseBinding = enable10.sparseResidencyBuffer = device->support_sparse;
+        }
         // no need to chain enable10 -> enable11 here as it is done in features2
 
         // every kernel takes its tensors as 64-bit buffer device addresses

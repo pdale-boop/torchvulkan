@@ -5,6 +5,8 @@
 
 #include "vk_mem_alloc.h"
 
+#include <map>
+
 struct DeviceContext;
 
 enum class MemoryUsage {
@@ -24,6 +26,13 @@ public:
 
     VkResult createBuffer(size_t size, MemoryUsage usage);
     VkResult importHostPointer(void* ptr, size_t count);
+    // a reserved range of device addresses with no memory behind it yet (a sparse buffer); bindPages backs parts of it
+    VkResult createSparse(size_t size);
+    VkResult bindPages(uint64_t offset, uint64_t size);
+    VkResult unbindPages(uint64_t offset, uint64_t size);
+    bool sparse() const { return sparse_; }
+    uint64_t pageGranularity() const { return granularity_; }
+    size_t residentBytes() const;
 
     void* data() { return mappedData_; }
     size_t size() const { return size_; }
@@ -61,6 +70,11 @@ private:
     bool imported_ = false;
     bool tuning_ = false; // created while a tuner timed its candidates
     uint64_t hostOffset_ = 0;
+    bool sparse_ = false;
+    uint64_t granularity_ = 0;
+    uint32_t sparseTypeBits_ = 0;
+    std::map<uint64_t, std::pair<uint64_t, VmaAllocation>> pages_; // offset -> (size, memory) of each bound range
+    VkResult bindSparse(const VkSparseMemoryBind* binds, uint32_t count);
 };
 
 inline c10::DeleterFnPtr& storage_slice_deleter()

@@ -96,6 +96,45 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         globalVulkanAllocator.resetPeakStats(static_cast<c10::DeviceIndex>(device_index));
     });
 
+    // Experimental: a reserved range of device addresses, as a uint8 tensor with no memory behind it. _vm_map backs a
+    // byte range of it with device memory, _vm_unmap releases that memory (its contents are lost); reads of unmapped
+    // bytes return 0 and writes to them are dropped. Tensors placed in it (storage slices) keep their addresses.
+    m.def("_vm_reserve", [](int64_t device_index, int64_t nbytes) -> at::Tensor {
+        DeviceContext* device = VulkanContext::Instance().GetDeviceContext(static_cast<c10::DeviceIndex>(device_index));
+        auto buffer = std::make_unique<VulkanBuffer>(device);
+        VkResult result = buffer->createSparse(static_cast<size_t>(nbytes));
+        TORCH_CHECK(result == VK_SUCCESS, "torchvulkan: cannot reserve ", nbytes, " bytes of device addresses on '", device->properties.deviceName,
+                    "' (VkResult ", result, ")");
+        c10::Device where(c10::DeviceType::PrivateUse1, static_cast<c10::DeviceIndex>(device_index));
+        VulkanBuffer* raw = buffer.release();
+        auto storage = c10::make_intrusive<c10::StorageImpl>(c10::StorageImpl::use_byte_size_t(), static_cast<size_t>(nbytes),
+            c10::DataPtr(raw, raw, [](void* ptr) {
+                if (ptr != nullptr && !VulkanContext::IsInBadFork() && !VulkanContext::IsShutDown()) delete static_cast<VulkanBuffer*>(ptr);
+            }, where), nullptr, /* resizable = */ false);
+        at::Tensor tensor = at::detail::make_tensor<at::TensorImpl>(std::move(storage), c10::DispatchKey::PrivateUse1, c10::scalarTypeToTypeMeta(at::kByte));
+        tensor.unsafeGetTensorImpl()->set_sizes_contiguous({nbytes});
+        return tensor;
+    });
+
+    auto sparse_of = [](const at::Tensor& range) {
+        VulkanBuffer* buffer = extract_buffer(range.storage());
+        TORCH_CHECK(buffer != nullptr && buffer->sparse(), "torchvulkan: not a tensor from _vm_reserve");
+        return buffer;
+    };
+
+    m.def("_vm_map", [sparse_of](const at::Tensor& range, int64_t offset, int64_t nbytes) {
+        VkResult result = sparse_of(range)->bindPages(static_cast<uint64_t>(offset), static_cast<uint64_t>(nbytes));
+        TORCH_CHECK(result == VK_SUCCESS, "torchvulkan: cannot map ", nbytes, " bytes at ", offset, " (VkResult ", result, ")");
+    }, py::call_guard<py::gil_scoped_release>());
+
+    m.def("_vm_unmap", [sparse_of](const at::Tensor& range, int64_t offset, int64_t nbytes) {
+        VkResult result = sparse_of(range)->unbindPages(static_cast<uint64_t>(offset), static_cast<uint64_t>(nbytes));
+        TORCH_CHECK(result == VK_SUCCESS, "torchvulkan: cannot unmap ", nbytes, " bytes at ", offset, " (VkResult ", result, ")");
+    }, py::call_guard<py::gil_scoped_release>());
+
+    m.def("_vm_granularity", [sparse_of](const at::Tensor& range) -> int64_t { return static_cast<int64_t>(sparse_of(range)->pageGranularity()); });
+    m.def("_vm_resident", [sparse_of](const at::Tensor& range) -> int64_t { return static_cast<int64_t>(sparse_of(range)->residentBytes()); });
+
     m.def("_record_storage_slice_deleter", [](const at::Tensor& slice) {
         storage_slice_deleter() = slice.storage().data_ptr().get_deleter();
     });
