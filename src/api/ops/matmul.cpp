@@ -257,8 +257,11 @@ TuneDispatch matmul_simd_dispatch(
 
     uint32_t vecSize = get_dtype_vec_size(result_dtype);
     uint32_t isBiasAligned = has_bias ? ops.bias_b.is_contiguous() : 1;
+    // F.linear's B = weight.t() is K-major: the SIMD kernel reads it as its N x K transpose, along K
+    uint32_t bKMajor = ops.other_b.stride(1) == 1 && ops.other_b.stride(2) != 1;
+    at::Tensor bRows = bKMajor ? ops.other_b.transpose(1, 2) : ops.other_b;
     uint32_t isAligned = (K % vecSize == 0) && (N % vecSize == 0) &&
-                         ops.self_b.is_contiguous() && ops.other_b.is_contiguous() && isBiasAligned;
+                         ops.self_b.is_contiguous() && bRows.is_contiguous() && isBiasAligned;
 
     uint32_t strides_a[4], strides_b[4], strides_c[4];
     uint32_t strides_bias[4] = {0, 0, 0, 0};
@@ -273,7 +276,6 @@ TuneDispatch matmul_simd_dispatch(
     Dot2Kind dot2 = use_dot2 ? matmul_dot2_kind(get_device_context(out), result_dtype) : Dot2Kind::None;
     if (dot2 != Dot2Kind::None)
     {
-        uint32_t b_kmajor = strides_b[1] == 1 && strides_b[2] != 1;
         uint32_t a_mmajor = strides_a[1] == 1 && strides_a[2] != 1;
         TORCH_INTERNAL_ASSERT(tile_m == 64 || tile_m == 128, "dot2 matmul tile_m ", tile_m, " is not 64 or 128");
         // a B too large to stay cached is read again for every row tile; walking 8 row tiles per column tile reads it
@@ -288,7 +290,7 @@ TuneDispatch matmul_simd_dispatch(
              .push(static_cast<uint32_t>(activation))
              .push(tile_m)
              .at(7)
-             .push(b_kmajor)
+             .push(bKMajor)
              .at(9)
              .push(uint32_t(matmul_dot2_vec_loads(ops, b0)))
              .push(a_mmajor)
@@ -297,13 +299,16 @@ TuneDispatch matmul_simd_dispatch(
     }
     else
     {
+        if (bKMajor) strides_of(bRows, strides_b);
         d.key = ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype};
         d.spd.push(MATMUL_WG)
              .push(MATMUL_WG)
              .push(isAligned)
              .push(has_bias)
              .push(static_cast<uint32_t>(activation))
-             .push(tile_m);
+             .push(tile_m)
+             .at(7)
+             .push(bKMajor);
     }
 
     d.pcs.push(get_batch_address(ops.self_b, b0))

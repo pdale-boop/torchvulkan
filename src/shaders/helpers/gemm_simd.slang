@@ -147,6 +147,7 @@ public void matmulTile<
     uint vectors_B = (TILE_K * TILE_N) / VEC;
     uint loads_per_thread_A = vectors_A / threads;
     uint loads_per_thread_B = vectors_B / threads;
+    uint elements_per_thread_B = (TILE_K * TILE_N) / threads;
 
     for (uint k_block = 0; k_block < K; k_block += TILE_K)
     {
@@ -187,38 +188,58 @@ public void matmulTile<
             }
         }
 
-        // loads a TILE_K x TILE_N block of B into shared memory
-        [unroll] for (int i = 0; i < loads_per_thread_B; ++i)
+        if (B_KMAJOR == 1)
         {
-            uint load_idx = thread_idx + (i * threads);
-            uint row_B = load_idx / VECTORS_PER_TILE_ROW_N;
-            uint col_B = (load_idx % VECTORS_PER_TILE_ROW_N) * VEC;
-
-            uint global_row = k_block + row_B;
-            uint global_col = wg.x * TILE_N + col_B;
-
-            vector<T, VEC> loaded_vec = vector<T, VEC>(T(0));
-
-            if (IS_ALIGNED == 1)
+            // b is B's N x K transpose: consecutive lanes read consecutive k of one of its rows, and each value goes to its
+            // [k][n] place
+            [unroll] for (int i = 0; i < elements_per_thread_B; ++i)
             {
-                if (global_row < K && global_col < N)
-                {
-                    [unroll] for (int v = 0; v < VEC; ++v) loaded_vec[v] = b.load(batch, global_row, global_col + v);
-                }
+                uint load_idx = thread_idx + (i * threads);
+                uint n = load_idx / TILE_K;
+                uint k = load_idx % TILE_K;
+
+                uint global_row = wg.x * TILE_N + n;
+                uint global_col = k_block + k;
+
+                T value = (global_row < N && global_col < K) ? b.load(batch, global_row, global_col) : T(0);
+                smemB[k * VECTORS_PER_TILE_ROW_N + n / VEC][n % VEC] = value;
             }
-            else
+        }
+        else
+        {
+            // loads a TILE_K x TILE_N block of B into shared memory
+            [unroll] for (int i = 0; i < loads_per_thread_B; ++i)
             {
-                [unroll] for (int v = 0; v < VEC; ++v)
+                uint load_idx = thread_idx + (i * threads);
+                uint row_B = load_idx / VECTORS_PER_TILE_ROW_N;
+                uint col_B = (load_idx % VECTORS_PER_TILE_ROW_N) * VEC;
+
+                uint global_row = k_block + row_B;
+                uint global_col = wg.x * TILE_N + col_B;
+
+                vector<T, VEC> loaded_vec = vector<T, VEC>(T(0));
+
+                if (IS_ALIGNED == 1)
                 {
-                    if (global_row < K && (global_col + v) < N)
+                    if (global_row < K && global_col < N)
                     {
-                        loaded_vec[v] = b.load(batch, global_row, global_col + v);
+                        [unroll] for (int v = 0; v < VEC; ++v) loaded_vec[v] = b.load(batch, global_row, global_col + v);
                     }
                 }
-            }
+                else
+                {
+                    [unroll] for (int v = 0; v < VEC; ++v)
+                    {
+                        if (global_row < K && (global_col + v) < N)
+                        {
+                            loaded_vec[v] = b.load(batch, global_row, global_col + v);
+                        }
+                    }
+                }
 
-            uint vec_col = col_B / VEC;
-            smemB[row_B * VECTORS_PER_TILE_ROW_N + vec_col] = loaded_vec;
+                uint vec_col = col_B / VEC;
+                smemB[row_B * VECTORS_PER_TILE_ROW_N + vec_col] = loaded_vec;
+            }
         }
 
         GroupMemoryBarrierWithGroupSync();
