@@ -117,9 +117,64 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         return tensor;
     });
 
+    // Experimental: an ordinary device buffer of nbytes, allocated once, as a uint8 tensor that _vm_upload_async (with no
+    // ranges) can upload into from the upload queue. Tensors placed in it are storage slices; they can be pointed at
+    // other parts of it with set_.
+    m.def("_vm_pool", [](int64_t device_index, int64_t nbytes) -> at::Tensor {
+        DeviceContext* device = VulkanContext::Instance().GetDeviceContext(static_cast<c10::DeviceIndex>(device_index));
+        auto buffer = std::make_unique<VulkanBuffer>(device);
+        VkResult result = buffer->createPool(static_cast<size_t>(nbytes));
+        TORCH_CHECK(result == VK_SUCCESS, "torchvulkan: cannot allocate a ", nbytes, "-byte pool on '", device->properties.deviceName, "' (VkResult ", result, ")");
+        c10::Device where(c10::DeviceType::PrivateUse1, static_cast<c10::DeviceIndex>(device_index));
+        VulkanBuffer* raw = buffer.release();
+        auto storage = c10::make_intrusive<c10::StorageImpl>(c10::StorageImpl::use_byte_size_t(), static_cast<size_t>(nbytes),
+            c10::DataPtr(raw, raw, [](void* ptr) {
+                if (ptr != nullptr && !VulkanContext::IsInBadFork() && !VulkanContext::IsShutDown()) delete static_cast<VulkanBuffer*>(ptr);
+            }, where), nullptr, /* resizable = */ false);
+        at::Tensor tensor = at::detail::make_tensor<at::TensorImpl>(std::move(storage), c10::DispatchKey::PrivateUse1, c10::scalarTypeToTypeMeta(at::kByte));
+        tensor.unsafeGetTensorImpl()->set_sizes_contiguous({nbytes});
+        return tensor;
+    });
+
+    // Experimental: nbytes of host memory allocated (and pinned) by the driver, as a CPU uint8 tensor; uploads from it
+    // with _vm_upload_async need no import.
+    m.def("_vm_host_buffer", [](int64_t device_index, int64_t nbytes) -> at::Tensor {
+        DeviceContext* device = VulkanContext::Instance().GetDeviceContext(static_cast<c10::DeviceIndex>(device_index));
+        auto buffer = std::make_unique<VulkanBuffer>(device);
+        VkResult result = buffer->createHostStaging(static_cast<size_t>(nbytes));
+        TORCH_CHECK(result == VK_SUCCESS, "torchvulkan: cannot allocate ", nbytes, " bytes of host memory for '", device->properties.deviceName, "' (VkResult ", result, ")");
+        VulkanBuffer* raw = buffer.release();
+        void* ptr = raw->data();
+        {
+            std::lock_guard<std::mutex> lock(device->transferMutex);
+            device->hostBuffers[reinterpret_cast<uintptr_t>(ptr)] = raw;
+        }
+        return torch::from_blob(ptr, {nbytes}, [raw, device](void* p) {
+            if (VulkanContext::IsInBadFork() || VulkanContext::IsShutDown()) return;
+            {
+                std::lock_guard<std::mutex> lock(device->transferMutex);
+                device->hostBuffers.erase(reinterpret_cast<uintptr_t>(p));
+            }
+            if (device->transferTimeline != VK_NULL_HANDLE) { // an upload from it may still be running
+                uint64_t value;
+                { std::lock_guard<std::mutex> lock(device->transferMutex); value = device->transferSignalled; }
+                VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+                wait.semaphoreCount = 1;
+                wait.pSemaphores = &device->transferTimeline;
+                wait.pValues = &value;
+                if (value) device->device_table.vkWaitSemaphores(device->device, &wait, UINT64_MAX);
+            }
+            delete raw;
+        }, at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+    });
+
+    m.def("_vm_has_upload_queue", [](int64_t device_index) -> bool {
+        return VulkanContext::Instance().GetDeviceContext(static_cast<c10::DeviceIndex>(device_index))->transferQueue != VK_NULL_HANDLE;
+    });
+
     auto sparse_of = [](const at::Tensor& range) {
         VulkanBuffer* buffer = extract_buffer(range.storage());
-        TORCH_CHECK(buffer != nullptr && buffer->sparse(), "torchvulkan: not a tensor from _vm_reserve");
+        TORCH_CHECK(buffer != nullptr && (buffer->sparse() || buffer->pool()), "torchvulkan: not a tensor from _vm_reserve or _vm_pool");
         return buffer;
     };
 
@@ -156,6 +211,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         uint64_t value = static_cast<uint64_t>(ticket), current = device->computeWaitValue.load();
         while (current < value && !device->computeWaitValue.compare_exchange_weak(current, value)) {}
     });
+
+    m.def("_vm_keep_imports", [sparse_of](const at::Tensor& range, bool keep) { sparse_of(range)->setKeepImports(keep); });
 
     m.def("_vm_granularity", [sparse_of](const at::Tensor& range) -> int64_t { return static_cast<int64_t>(sparse_of(range)->pageGranularity()); });
     m.def("_vm_resident", [sparse_of](const at::Tensor& range) -> int64_t { return static_cast<int64_t>(sparse_of(range)->residentBytes()); });

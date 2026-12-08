@@ -38,6 +38,11 @@ public:
     // compute still uses what it unmaps (e.g. by synchronizing first).
     VkResult remapAndUploadAsync(const Ranges& unmap, const Ranges& map, const void* host, size_t bytes, uint64_t dstOffset, uint64_t* ticket);
     bool sparse() const { return sparse_; }
+    // an ordinary device buffer allocated once, which the upload queue can also write (remapAndUploadAsync without ranges)
+    VkResult createPool(size_t size);
+    // host-visible memory allocated by the driver, mapped, that the upload queue can read: pinned without importing
+    VkResult createHostStaging(size_t size);
+    bool pool() const { return pool_; }
     uint64_t pageGranularity() const { return granularity_; }
     size_t residentBytes() const;
     size_t poolFreeBytes() const { return free_.size() * chunk_; }
@@ -79,12 +84,18 @@ private:
     bool tuning_ = false; // created while a tuner timed its candidates
     uint64_t hostOffset_ = 0;
     bool sparse_ = false;
+    bool pool_ = false;
     uint64_t granularity_ = 0;
     uint64_t chunk_ = 0;
     std::vector<VmaAllocation> chunks_;
     std::vector<uint32_t> free_;
     std::map<uint64_t, std::pair<uint64_t, std::vector<uint32_t>>> pages_; // offset -> (size, chunks) of each mapped range
     std::map<const void*, std::unique_ptr<VulkanBuffer>> hostImports_; // host memory imported once, for the upload queue
+    bool keepImports_ = true; // false: release each import once its upload is done
+    std::vector<std::pair<uint64_t, std::unique_ptr<VulkanBuffer>>> retiredImports_; // released once the timeline passes
+public:
+    void setKeepImports(bool keep) { keepImports_ = keep; }
+private:
     VkResult bindSparse(const VkSparseMemoryBind* binds, uint32_t count);
     VkResult planRemap(const Ranges& unmap, const Ranges& map, std::vector<VkSparseMemoryBind>& binds, size_t& unbinds);
     void waitUploads();

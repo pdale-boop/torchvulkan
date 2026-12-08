@@ -7,6 +7,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <map>
 #include <vector>
 
 #include "vk_mem_alloc.h"
@@ -42,6 +43,8 @@ private:
     DeviceContext* device_;
 };
 
+class VulkanBuffer;
+
 struct DeviceContext {
     c10::DeviceIndex index = -1;
     VkDevice device = VK_NULL_HANDLE;
@@ -73,6 +76,7 @@ struct DeviceContext {
     std::atomic<uint64_t> computeWaitValue{0};
     std::mutex transferMutex;
     std::vector<std::pair<uint64_t, VkCommandBuffer>> transferCommands; // freed once the timeline passes their value
+    std::map<uintptr_t, VulkanBuffer*> hostBuffers; // driver-allocated host buffers by mapped address, under transferMutex
     bool support_int64 = false;
     bool support_float16 = false;
     bool support_bfloat16 = false;

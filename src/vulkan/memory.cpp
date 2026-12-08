@@ -105,6 +105,57 @@ VkResult VulkanBuffer::createSparse(size_t size, size_t poolBytes, size_t chunkB
     return VK_SUCCESS;
 }
 
+VkResult VulkanBuffer::createPool(size_t size)
+{
+    VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bufferInfo.size = size;
+    bufferInfo.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                       VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const uint32_t families[2] = {owner_->computeQueueFamily, owner_->transferQueueFamily};
+    if (owner_->transferQueue != VK_NULL_HANDLE && owner_->transferQueueFamily != owner_->computeQueueFamily) {
+        bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bufferInfo.queueFamilyIndexCount = 2;
+        bufferInfo.pQueueFamilyIndices = families;
+    }
+    VmaAllocationCreateInfo create{};
+    create.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    create.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    create.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    VkResult result = vmaCreateBuffer(owner_->allocator, &bufferInfo, &create, &buffer_, &allocation_, &allocInfo_);
+    if (result != VK_SUCCESS) { buffer_ = VK_NULL_HANDLE; allocation_ = VK_NULL_HANDLE; return result; }
+    size_ = size;
+    usage_ = MemoryUsage::DEVICE_ONLY;
+    pool_ = true;
+    VkBufferDeviceAddressInfo bdaInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    bdaInfo.buffer = buffer_;
+    bufferAddress_ = owner_->device_table.vkGetBufferDeviceAddress(owner_->device, &bdaInfo);
+    return VK_SUCCESS;
+}
+
+VkResult VulkanBuffer::createHostStaging(size_t size)
+{
+    VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bufferInfo.size = size;
+    bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const uint32_t families[2] = {owner_->computeQueueFamily, owner_->transferQueueFamily};
+    if (owner_->transferQueue != VK_NULL_HANDLE && owner_->transferQueueFamily != owner_->computeQueueFamily) {
+        bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bufferInfo.queueFamilyIndexCount = 2;
+        bufferInfo.pQueueFamilyIndices = families;
+    }
+    VmaAllocationCreateInfo create{};
+    create.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+    create.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    VkResult result = vmaCreateBuffer(owner_->allocator, &bufferInfo, &create, &buffer_, &allocation_, &allocInfo_);
+    if (result != VK_SUCCESS) { buffer_ = VK_NULL_HANDLE; allocation_ = VK_NULL_HANDLE; return result; }
+    size_ = size;
+    usage_ = MemoryUsage::HOST_TO_DEVICE;
+    mappedData_ = allocInfo_.pMappedData;
+    deviceLocal_ = false;
+    pool_ = true; // not tracked or cached, like a pool
+    return VK_SUCCESS;
+}
+
 VkResult VulkanBuffer::bindSparse(const VkSparseMemoryBind* binds, uint32_t count)
 {
     // pending work may use the old mapping: finish it, then bind on the same queue and wait
@@ -210,7 +261,18 @@ VkResult VulkanBuffer::remapAndUploadAsync(const Ranges& unmap, const Ranges& ma
     DeviceContext* d = owner_;
     if (d->transferQueue == VK_NULL_HANDLE) return VK_ERROR_FEATURE_NOT_PRESENT;
     VulkanBuffer* staging = nullptr;
+    uint64_t srcOffset = 0;
     if (host != nullptr) {
+        // a driver-allocated host buffer needs no import
+        std::lock_guard<std::mutex> lock(d->transferMutex);
+        auto it = d->hostBuffers.upper_bound(reinterpret_cast<uintptr_t>(host));
+        if (it != d->hostBuffers.begin()) {
+            --it;
+            const uintptr_t at = reinterpret_cast<uintptr_t>(host) - it->first;
+            if (at + bytes <= it->second->size()) { staging = it->second; srcOffset = at; }
+        }
+    }
+    if (host != nullptr && staging == nullptr) {
         auto found = hostImports_.find(host);
         if (found == hostImports_.end() || found->second->size() < bytes + found->second->hostOffset()) {
             auto imported = std::make_unique<VulkanBuffer>(d);
@@ -219,16 +281,26 @@ VkResult VulkanBuffer::remapAndUploadAsync(const Ranges& unmap, const Ranges& ma
             found = hostImports_.insert_or_assign(host, std::move(imported)).first;
         }
         staging = found->second.get();
+        srcOffset = staging->hostOffset();
     }
     std::vector<VkSparseMemoryBind> binds;
     size_t unbinds = 0;
-    VkResult result = planRemap(unmap, map, binds, unbinds);
-    if (result != VK_SUCCESS && binds.empty()) return result;
+    VkResult result = VK_SUCCESS;
+    if (sparse_) {
+        result = planRemap(unmap, map, binds, unbinds);
+        if (result != VK_SUCCESS && binds.empty()) return result;
+    } else if (!pool_ || !unmap.empty() || !map.empty()) {
+        return VK_ERROR_VALIDATION_FAILED_EXT; // a pool has nothing to map
+    }
 
     std::lock_guard<std::mutex> lock(d->transferMutex);
     // free the command buffers the timeline has passed
     uint64_t reached = 0;
     d->device_table.vkGetSemaphoreCounterValue(d->device, d->transferTimeline, &reached);
+    for (auto it = retiredImports_.begin(); it != retiredImports_.end();) {
+        if (it->first <= reached) it = retiredImports_.erase(it);
+        else ++it;
+    }
     auto& commands = d->transferCommands;
     for (auto it = commands.begin(); it != commands.end();) {
         if (it->first <= reached) { d->device_table.vkFreeCommandBuffers(d->device, d->transferPool, 1, &it->second); it = commands.erase(it); }
@@ -267,7 +339,7 @@ VkResult VulkanBuffer::remapAndUploadAsync(const Ranges& unmap, const Ranges& ma
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         d->device_table.vkBeginCommandBuffer(cmd, &begin);
-        VkBufferCopy region{staging->hostOffset(), dstOffset, bytes};
+        VkBufferCopy region{srcOffset, dstOffset, bytes};
         d->device_table.vkCmdCopyBuffer(cmd, staging->buffer(), buffer_, 1, &region);
         d->device_table.vkEndCommandBuffer(cmd);
         const uint64_t wait = d->transferSignalled, signal = wait + 1;
@@ -292,6 +364,11 @@ VkResult VulkanBuffer::remapAndUploadAsync(const Ranges& unmap, const Ranges& ma
         }
         d->transferSignalled = signal;
         commands.push_back({signal, cmd});
+        if (!keepImports_ && hostImports_.count(host)) {
+            auto found = hostImports_.find(host);
+            retiredImports_.push_back({signal, std::move(found->second)});
+            hostImports_.erase(found);
+        }
     }
     *ticket = d->transferSignalled;
     return VK_SUCCESS;
@@ -396,6 +473,7 @@ void VulkanBuffer::release()
         owner_->flush();
         waitUploads();
         hostImports_.clear();
+        retiredImports_.clear();
         owner_->device_table.vkDestroyBuffer(owner_->device, buffer_, nullptr);
         for (VmaAllocation chunk : chunks_) vmaFreeMemory(owner_->allocator, chunk);
         chunks_.clear();
@@ -403,6 +481,13 @@ void VulkanBuffer::release()
         pages_.clear();
         buffer_ = VK_NULL_HANDLE;
         return;
+    }
+    if (pool_)
+    {
+        owner_->flush();
+        waitUploads();
+        hostImports_.clear();
+        retiredImports_.clear();
     }
     if (imported_) 
     {
@@ -423,7 +508,7 @@ void VulkanBuffer::release()
 VulkanBuffer::~VulkanBuffer()
 {
     if (buffer_ == VK_NULL_HANDLE) return;
-    if (!sparse_) owner_->untrackBuffer(this);
+    if (!sparse_ && !pool_) owner_->untrackBuffer(this);
     release();
 }
 
