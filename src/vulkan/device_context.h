@@ -7,6 +7,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "vk_mem_alloc.h"
 #include "cache.h"
@@ -62,6 +63,16 @@ struct DeviceContext {
 
     bool support_float64 = false;
     bool support_sparse = false; // sparse residency buffers, bindable on the compute queue
+    // experimental VM ranges: a second queue for binds and uploads, ordered by a timeline semaphore; a compute submit
+    // waits on the GPU for the timeline to reach computeWaitValue (then resets it), so uploads overlap earlier compute
+    VkQueue transferQueue = VK_NULL_HANDLE;
+    uint32_t transferQueueFamily = UINT32_MAX;
+    VkCommandPool transferPool = VK_NULL_HANDLE;
+    VkSemaphore transferTimeline = VK_NULL_HANDLE;
+    uint64_t transferSignalled = 0; // the last value handed out, under transferMutex
+    std::atomic<uint64_t> computeWaitValue{0};
+    std::mutex transferMutex;
+    std::vector<std::pair<uint64_t, VkCommandBuffer>> transferCommands; // freed once the timeline passes their value
     bool support_int64 = false;
     bool support_float16 = false;
     bool support_bfloat16 = false;

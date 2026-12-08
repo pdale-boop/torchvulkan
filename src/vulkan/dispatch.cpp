@@ -153,6 +153,18 @@ void DAGDispatcher::dispatch(const std::vector<std::unique_ptr<OpInfo>>& operati
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &cmd;
+    // wait (on the GPU) for uploads this batch's weights came with, see DeviceContext::computeWaitValue
+    uint64_t waitValue = device->computeWaitValue.exchange(0);
+    VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    if (waitValue != 0) {
+        timeline.waitSemaphoreValueCount = 1;
+        timeline.pWaitSemaphoreValues = &waitValue;
+        submitInfo.pNext = &timeline;
+        submitInfo.waitSemaphoreCount = 1;
+        submitInfo.pWaitSemaphores = &device->transferTimeline;
+        submitInfo.pWaitDstStageMask = &waitStage;
+    }
 
     VkFence fence = device->cache.allocateFence();
     VkResult submit_result = device->device_table.vkQueueSubmit(device->computeQueue, 1, &submitInfo, fence);

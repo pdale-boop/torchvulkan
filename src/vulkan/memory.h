@@ -6,6 +6,8 @@
 #include "vk_mem_alloc.h"
 
 #include <map>
+#include <memory>
+#include <vector>
 
 struct DeviceContext;
 
@@ -31,6 +33,10 @@ public:
     VkResult createSparse(size_t size, size_t poolBytes, size_t chunkBytes);
     using Ranges = std::vector<std::pair<uint64_t, uint64_t>>; // (offset, size)
     VkResult remap(const Ranges& unmap, const Ranges& map);
+    // the same on the device's upload queue, followed by an upload of host bytes to dstOffset (none if host is null),
+    // without waiting; returns the upload queue's timeline value that marks it done. The caller makes sure no pending
+    // compute still uses what it unmaps (e.g. by synchronizing first).
+    VkResult remapAndUploadAsync(const Ranges& unmap, const Ranges& map, const void* host, size_t bytes, uint64_t dstOffset, uint64_t* ticket);
     bool sparse() const { return sparse_; }
     uint64_t pageGranularity() const { return granularity_; }
     size_t residentBytes() const;
@@ -78,7 +84,10 @@ private:
     std::vector<VmaAllocation> chunks_;
     std::vector<uint32_t> free_;
     std::map<uint64_t, std::pair<uint64_t, std::vector<uint32_t>>> pages_; // offset -> (size, chunks) of each mapped range
+    std::map<const void*, std::unique_ptr<VulkanBuffer>> hostImports_; // host memory imported once, for the upload queue
     VkResult bindSparse(const VkSparseMemoryBind* binds, uint32_t count);
+    VkResult planRemap(const Ranges& unmap, const Ranges& map, std::vector<VkSparseMemoryBind>& binds, size_t& unbinds);
+    void waitUploads();
 };
 
 inline c10::DeleterFnPtr& storage_slice_deleter()

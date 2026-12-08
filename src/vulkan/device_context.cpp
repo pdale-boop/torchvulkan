@@ -192,6 +192,10 @@ void DeviceContext::destroy()
 
     if (commandPool != VK_NULL_HANDLE) device_table.vkDestroyCommandPool(device, commandPool, nullptr);
     commandPool = VK_NULL_HANDLE;
+    if (transferPool != VK_NULL_HANDLE) device_table.vkDestroyCommandPool(device, transferPool, nullptr);
+    transferPool = VK_NULL_HANDLE;
+    if (transferTimeline != VK_NULL_HANDLE) device_table.vkDestroySemaphore(device, transferTimeline, nullptr);
+    transferTimeline = VK_NULL_HANDLE;
     if (allocator != VK_NULL_HANDLE) vmaDestroyAllocator(allocator);
     allocator = VK_NULL_HANDLE;
     if (device != VK_NULL_HANDLE) device_table.vkDestroyDevice(device, nullptr);

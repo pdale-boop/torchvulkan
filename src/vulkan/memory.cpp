@@ -70,6 +70,12 @@ VkResult VulkanBuffer::createSparse(size_t size, size_t poolBytes, size_t chunkB
     bufferInfo.size = size;
     bufferInfo.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                        VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const uint32_t families[2] = {owner_->computeQueueFamily, owner_->transferQueueFamily};
+    if (owner_->transferQueue != VK_NULL_HANDLE && owner_->transferQueueFamily != owner_->computeQueueFamily) {
+        bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT; // compute and the upload queue use it without ownership transfers
+        bufferInfo.queueFamilyIndexCount = 2;
+        bufferInfo.pQueueFamilyIndices = families;
+    }
     VkResult result = owner_->device_table.vkCreateBuffer(owner_->device, &bufferInfo, nullptr, &buffer_);
     if (result != VK_SUCCESS) { buffer_ = VK_NULL_HANDLE; return result; }
     VkMemoryRequirements requirements{};
@@ -117,12 +123,11 @@ VkResult VulkanBuffer::bindSparse(const VkSparseMemoryBind* binds, uint32_t coun
     return result;
 }
 
-VkResult VulkanBuffer::remap(const Ranges& unmap, const Ranges& map)
+VkResult VulkanBuffer::planRemap(const Ranges& unmap, const Ranges& map, std::vector<VkSparseMemoryBind>& binds, size_t& unbinds)
 {
+    // updates the bookkeeping and fills binds: the unmaps first (unbinds of them), then the maps
     if (!sparse_) return VK_ERROR_VALIDATION_FAILED_EXT;
-    std::vector<VkSparseMemoryBind> binds;
     std::vector<uint32_t> released;
-    // unmap: every mapped range that starts inside one of the given ranges
     for (const auto& [offset, size] : unmap) {
         for (auto it = pages_.lower_bound(offset); it != pages_.end() && it->first < offset + size;) {
             for (size_t i = 0; i < it->second.second.size(); i++) {
@@ -134,14 +139,12 @@ VkResult VulkanBuffer::remap(const Ranges& unmap, const Ranges& map)
         }
     }
     free_.insert(free_.end(), released.begin(), released.end());
-    const size_t unbinds = binds.size();
-    // map: chunks from the pool, granularity-aligned, not overlapping a mapped range
-    std::vector<std::pair<uint64_t, std::pair<uint64_t, std::vector<uint32_t>>>> added;
+    unbinds = binds.size();
+    std::vector<std::pair<uint64_t, std::vector<uint32_t>>> added;
     auto fail = [&](VkResult error) {
-        // drop the maps made so far, but carry out the unmaps: their chunks are already back in the pool
-        for (auto& a : added) { pages_.erase(a.first); free_.insert(free_.end(), a.second.second.begin(), a.second.second.end()); }
+        // drop the maps made so far, keep the unmaps: their chunks are already back in the pool
+        for (auto& a : added) { pages_.erase(a.first); free_.insert(free_.end(), a.second.begin(), a.second.end()); }
         binds.resize(unbinds);
-        if (!binds.empty()) bindSparse(binds.data(), static_cast<uint32_t>(binds.size()));
         return error;
     };
     for (auto [offset, size] : map) {
@@ -161,20 +164,137 @@ VkResult VulkanBuffer::remap(const Ranges& unmap, const Ranges& map)
             binds.push_back({offset + at, std::min(chunk_, size - at), info.deviceMemory, info.offset, 0});
         }
         pages_[offset] = {size, taken};
-        added.push_back({offset, {size, taken}});
+        added.push_back({offset, taken});
     }
-    if (binds.empty()) return VK_SUCCESS;
-    // binds in one call aren't applied in a guaranteed order, so an unmap of addresses that are mapped again goes first, alone
-    bool reused = false;
-    for (size_t i = 0; i < unbinds && !reused; i++)
-        for (size_t j = unbinds; j < binds.size() && !reused; j++)
-            reused = binds[i].resourceOffset < binds[j].resourceOffset + binds[j].size && binds[j].resourceOffset < binds[i].resourceOffset + binds[i].size;
-    if (reused) {
+    return VK_SUCCESS;
+}
+
+VkResult VulkanBuffer::remap(const Ranges& unmap, const Ranges& map)
+{
+    std::vector<VkSparseMemoryBind> binds;
+    size_t unbinds = 0;
+    VkResult planned = planRemap(unmap, map, binds, unbinds);
+    waitUploads(); // nothing in flight on the upload queue may touch these chunks
+    // binds in one call aren't applied in a guaranteed order: unmaps go first, alone, when there are both
+    if (unbinds > 0 && binds.size() > unbinds) {
         VkResult result = bindSparse(binds.data(), static_cast<uint32_t>(unbinds));
         if (result != VK_SUCCESS) return result;
-        return bindSparse(binds.data() + unbinds, static_cast<uint32_t>(binds.size() - unbinds));
+        result = bindSparse(binds.data() + unbinds, static_cast<uint32_t>(binds.size() - unbinds));
+        return result != VK_SUCCESS ? result : planned;
     }
-    return bindSparse(binds.data(), static_cast<uint32_t>(binds.size()));
+    if (!binds.empty()) {
+        VkResult result = bindSparse(binds.data(), static_cast<uint32_t>(binds.size()));
+        if (result != VK_SUCCESS) return result;
+    }
+    return planned;
+}
+
+void VulkanBuffer::waitUploads()
+{
+    if (owner_->transferTimeline == VK_NULL_HANDLE) return;
+    uint64_t value;
+    {
+        std::lock_guard<std::mutex> lock(owner_->transferMutex);
+        value = owner_->transferSignalled;
+    }
+    if (value == 0) return;
+    VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    wait.semaphoreCount = 1;
+    wait.pSemaphores = &owner_->transferTimeline;
+    wait.pValues = &value;
+    owner_->device_table.vkWaitSemaphores(owner_->device, &wait, UINT64_MAX);
+}
+
+VkResult VulkanBuffer::remapAndUploadAsync(const Ranges& unmap, const Ranges& map, const void* host, size_t bytes, uint64_t dstOffset, uint64_t* ticket)
+{
+    DeviceContext* d = owner_;
+    if (d->transferQueue == VK_NULL_HANDLE) return VK_ERROR_FEATURE_NOT_PRESENT;
+    VulkanBuffer* staging = nullptr;
+    if (host != nullptr) {
+        auto found = hostImports_.find(host);
+        if (found == hostImports_.end() || found->second->size() < bytes + found->second->hostOffset()) {
+            auto imported = std::make_unique<VulkanBuffer>(d);
+            VkResult result = imported->importHostPointer(const_cast<void*>(host), bytes);
+            if (result != VK_SUCCESS) return result;
+            found = hostImports_.insert_or_assign(host, std::move(imported)).first;
+        }
+        staging = found->second.get();
+    }
+    std::vector<VkSparseMemoryBind> binds;
+    size_t unbinds = 0;
+    VkResult result = planRemap(unmap, map, binds, unbinds);
+    if (result != VK_SUCCESS && binds.empty()) return result;
+
+    std::lock_guard<std::mutex> lock(d->transferMutex);
+    // free the command buffers the timeline has passed
+    uint64_t reached = 0;
+    d->device_table.vkGetSemaphoreCounterValue(d->device, d->transferTimeline, &reached);
+    auto& commands = d->transferCommands;
+    for (auto it = commands.begin(); it != commands.end();) {
+        if (it->first <= reached) { d->device_table.vkFreeCommandBuffers(d->device, d->transferPool, 1, &it->second); it = commands.erase(it); }
+        else ++it;
+    }
+    // each step waits for the previous value on the timeline and signals the next one
+    auto bindStep = [&](const VkSparseMemoryBind* b, uint32_t n) {
+        const uint64_t wait = d->transferSignalled, signal = wait + 1;
+        VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        timeline.waitSemaphoreValueCount = wait ? 1 : 0;
+        timeline.pWaitSemaphoreValues = &wait;
+        timeline.signalSemaphoreValueCount = 1;
+        timeline.pSignalSemaphoreValues = &signal;
+        VkSparseBufferMemoryBindInfo bufferBind{buffer_, n, b};
+        VkBindSparseInfo info{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+        info.pNext = &timeline;
+        info.waitSemaphoreCount = wait ? 1 : 0;
+        info.pWaitSemaphores = &d->transferTimeline;
+        info.signalSemaphoreCount = 1;
+        info.pSignalSemaphores = &d->transferTimeline;
+        info.bufferBindCount = 1;
+        info.pBufferBinds = &bufferBind;
+        VkResult r = d->device_table.vkQueueBindSparse(d->transferQueue, 1, &info, VK_NULL_HANDLE);
+        if (r == VK_SUCCESS) d->transferSignalled = signal;
+        return r;
+    };
+    if (unbinds > 0 && (result = bindStep(binds.data(), static_cast<uint32_t>(unbinds))) != VK_SUCCESS) return result;
+    if (binds.size() > unbinds && (result = bindStep(binds.data() + unbinds, static_cast<uint32_t>(binds.size() - unbinds))) != VK_SUCCESS) return result;
+    if (staging != nullptr) {
+        VkCommandBufferAllocateInfo allocInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocInfo.commandPool = d->transferPool;
+        allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocInfo.commandBufferCount = 1;
+        VkCommandBuffer cmd;
+        if ((result = d->device_table.vkAllocateCommandBuffers(d->device, &allocInfo, &cmd)) != VK_SUCCESS) return result;
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        d->device_table.vkBeginCommandBuffer(cmd, &begin);
+        VkBufferCopy region{staging->hostOffset(), dstOffset, bytes};
+        d->device_table.vkCmdCopyBuffer(cmd, staging->buffer(), buffer_, 1, &region);
+        d->device_table.vkEndCommandBuffer(cmd);
+        const uint64_t wait = d->transferSignalled, signal = wait + 1;
+        VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        timeline.waitSemaphoreValueCount = wait ? 1 : 0;
+        timeline.pWaitSemaphoreValues = &wait;
+        timeline.signalSemaphoreValueCount = 1;
+        timeline.pSignalSemaphoreValues = &signal;
+        VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.pNext = &timeline;
+        submit.waitSemaphoreCount = wait ? 1 : 0;
+        submit.pWaitSemaphores = &d->transferTimeline;
+        submit.pWaitDstStageMask = &stage;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        submit.signalSemaphoreCount = 1;
+        submit.pSignalSemaphores = &d->transferTimeline;
+        if ((result = d->device_table.vkQueueSubmit(d->transferQueue, 1, &submit, VK_NULL_HANDLE)) != VK_SUCCESS) {
+            d->device_table.vkFreeCommandBuffers(d->device, d->transferPool, 1, &cmd);
+            return result;
+        }
+        d->transferSignalled = signal;
+        commands.push_back({signal, cmd});
+    }
+    *ticket = d->transferSignalled;
+    return VK_SUCCESS;
 }
 
 size_t VulkanBuffer::residentBytes() const
@@ -274,6 +394,8 @@ void VulkanBuffer::release()
     if (sparse_)
     {
         owner_->flush();
+        waitUploads();
+        hostImports_.clear();
         owner_->device_table.vkDestroyBuffer(owner_->device, buffer_, nullptr);
         for (VmaAllocation chunk : chunks_) vmaFreeMemory(owner_->allocator, chunk);
         chunks_.clear();

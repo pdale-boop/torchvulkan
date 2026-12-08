@@ -508,6 +508,7 @@ void VulkanContext::createDeviceWithExtensions()
         enable12.storagePushConstant8 = supported12.storagePushConstant8; // 8-bit kernels take T-typed scalars as push constants
         enable12.scalarBlockLayout = supported12.scalarBlockLayout;
         enable12.bufferDeviceAddress = supported12.bufferDeviceAddress;
+        enable12.timelineSemaphore = supported12.timelineSemaphore;
         enable12.shaderSubgroupExtendedTypes = supported12.shaderSubgroupExtendedTypes; // subgroup ops on 8/16/64-bit types for reductions
         enable12.vulkanMemoryModel = supported12.vulkanMemoryModel; // Slang's SPIR-V declares the Vulkan memory model
         enable12.vulkanMemoryModelDeviceScope = supported12.vulkanMemoryModelDeviceScope;
@@ -528,6 +529,16 @@ void VulkanContext::createDeviceWithExtensions()
             device->support_sparse = supportedFeatures2.features.sparseBinding && supportedFeatures2.features.sparseResidencyBuffer &&
                                      (families[device->computeQueueFamily].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
             enable10.sparseBinding = enable10.sparseResidencyBuffer = device->support_sparse;
+            // the upload queue: a transfer-only family with sparse binding (a copy engine), else a second compute queue
+            if (device->support_sparse && supported12.timelineSemaphore) {
+                for (uint32_t i = 0; i < familyCount && device->transferQueueFamily == UINT32_MAX; i++) {
+                    const VkQueueFlags flags = families[i].queueFlags;
+                    if ((flags & VK_QUEUE_TRANSFER_BIT) && (flags & VK_QUEUE_SPARSE_BINDING_BIT) && !(flags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)))
+                        device->transferQueueFamily = i;
+                }
+                if (device->transferQueueFamily == UINT32_MAX && families[device->computeQueueFamily].queueCount > 1)
+                    device->transferQueueFamily = device->computeQueueFamily;
+            }
         }
         // no need to chain enable10 -> enable11 here as it is done in features2
 
@@ -626,7 +637,12 @@ void VulkanContext::createDeviceWithExtensions()
         queueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
         queueInfo.queueFamilyIndex = device->computeQueueFamily;
         queueInfo.queueCount = 1;
-        queueInfo.pQueuePriorities = &priority;
+        float priorities[2] = {priority, priority};
+        queueInfo.pQueuePriorities = priorities;
+        VkDeviceQueueCreateInfo queueInfos[2] = {queueInfo, queueInfo};
+        uint32_t queueInfoCount = 1;
+        if (device->transferQueueFamily == device->computeQueueFamily) queueInfos[0].queueCount = 2;
+        else if (device->transferQueueFamily != UINT32_MAX) { queueInfos[1].queueFamilyIndex = device->transferQueueFamily; queueInfoCount = 2; }
 
         VkPhysicalDeviceFeatures2 features2{};
         features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -686,8 +702,8 @@ void VulkanContext::createDeviceWithExtensions()
 
         VkDeviceCreateInfo createInfo{};
         createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-        createInfo.queueCreateInfoCount = 1;
-        createInfo.pQueueCreateInfos = &queueInfo;
+        createInfo.queueCreateInfoCount = queueInfoCount;
+        createInfo.pQueueCreateInfos = queueInfos;
         createInfo.pNext = &features2;
         createInfo.pEnabledFeatures = VK_NULL_HANDLE;
         createInfo.enabledExtensionCount = static_cast<uint32_t>(deviceExtensions.size());
@@ -696,6 +712,22 @@ void VulkanContext::createDeviceWithExtensions()
         if (vkCreateDevice(device->physicalDevice, &createInfo, nullptr, &device->device) == VK_SUCCESS) {
             volkLoadDeviceTable(&device->device_table, device->device);
             device->device_table.vkGetDeviceQueue(device->device, device->computeQueueFamily, 0, &device->computeQueue);
+            if (device->transferQueueFamily != UINT32_MAX) {
+                device->device_table.vkGetDeviceQueue(device->device, device->transferQueueFamily,
+                                                      device->transferQueueFamily == device->computeQueueFamily ? 1 : 0, &device->transferQueue);
+                VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+                poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+                poolInfo.queueFamilyIndex = device->transferQueueFamily;
+                VkSemaphoreTypeCreateInfo typeInfo{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+                typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+                VkSemaphoreCreateInfo semaphoreInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+                semaphoreInfo.pNext = &typeInfo;
+                if (device->device_table.vkCreateCommandPool(device->device, &poolInfo, nullptr, &device->transferPool) != VK_SUCCESS ||
+                    device->device_table.vkCreateSemaphore(device->device, &semaphoreInfo, nullptr, &device->transferTimeline) != VK_SUCCESS) {
+                    device->transferQueue = VK_NULL_HANDLE;
+                    device->transferQueueFamily = UINT32_MAX;
+                }
+            }
             continue;
         }
             

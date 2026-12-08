@@ -129,6 +129,34 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         TORCH_CHECK(result == VK_SUCCESS, "torchvulkan: remap failed (VkResult ", result, ")");
     }, py::call_guard<py::gil_scoped_release>());
 
+    // remap on the upload queue, then copy host (a contiguous CPU tensor, kept alive by the caller; None for none) to
+    // dst_offset; returns at once with a ticket. _vm_wait(range, ticket) makes the next compute submission wait for it.
+    m.def("_vm_upload_async", [sparse_of](const at::Tensor& range, const VulkanBuffer::Ranges& unmap, const VulkanBuffer::Ranges& map,
+                                          const std::optional<at::Tensor>& host, int64_t dst_offset) -> int64_t {
+        const void* ptr = nullptr;
+        size_t bytes = 0;
+        if (host.has_value()) {
+            TORCH_CHECK(host->device().is_cpu() && host->is_contiguous(), "torchvulkan: host must be a contiguous CPU tensor");
+            ptr = host->data_ptr();
+            bytes = host->nbytes();
+        }
+        uint64_t ticket = 0;
+        VkResult result;
+        {
+            py::gil_scoped_release release;
+            result = sparse_of(range)->remapAndUploadAsync(unmap, map, ptr, bytes, static_cast<uint64_t>(dst_offset), &ticket);
+        }
+        TORCH_CHECK(result != VK_ERROR_OUT_OF_DEVICE_MEMORY, "torchvulkan: the range's memory pool is used up");
+        TORCH_CHECK(result == VK_SUCCESS, "torchvulkan: async remap/upload failed (VkResult ", result, ")");
+        return static_cast<int64_t>(ticket);
+    });
+
+    m.def("_vm_wait", [sparse_of](const at::Tensor& range, int64_t ticket) {
+        DeviceContext* device = sparse_of(range)->owner();
+        uint64_t value = static_cast<uint64_t>(ticket), current = device->computeWaitValue.load();
+        while (current < value && !device->computeWaitValue.compare_exchange_weak(current, value)) {}
+    });
+
     m.def("_vm_granularity", [sparse_of](const at::Tensor& range) -> int64_t { return static_cast<int64_t>(sparse_of(range)->pageGranularity()); });
     m.def("_vm_resident", [sparse_of](const at::Tensor& range) -> int64_t { return static_cast<int64_t>(sparse_of(range)->residentBytes()); });
     m.def("_vm_pool_free", [sparse_of](const at::Tensor& range) -> int64_t { return static_cast<int64_t>(sparse_of(range)->poolFreeBytes()); });
