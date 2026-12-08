@@ -4,6 +4,8 @@
 #include "memory.h"
 #include "device_context.h"
 
+#include <algorithm>
+
 VkResult VulkanBuffer::createBuffer(size_t size, MemoryUsage usage)
 {
     size_ = size;
@@ -60,7 +62,7 @@ VkResult VulkanBuffer::createBuffer(size_t size, MemoryUsage usage)
     return result;
 }
 
-VkResult VulkanBuffer::createSparse(size_t size)
+VkResult VulkanBuffer::createSparse(size_t size, size_t poolBytes, size_t chunkBytes)
 {
     if (!owner_->support_sparse) return VK_ERROR_FEATURE_NOT_PRESENT;
     VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -73,13 +75,27 @@ VkResult VulkanBuffer::createSparse(size_t size)
     VkMemoryRequirements requirements{};
     owner_->device_table.vkGetBufferMemoryRequirements(owner_->device, buffer_, &requirements);
     granularity_ = requirements.alignment;
-    sparseTypeBits_ = requirements.memoryTypeBits;
     size_ = size;
     usage_ = MemoryUsage::DEVICE_ONLY;
     sparse_ = true;
     VkBufferDeviceAddressInfo bdaInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     bdaInfo.buffer = buffer_;
     bufferAddress_ = owner_->device_table.vkGetBufferDeviceAddress(owner_->device, &bdaInfo);
+
+    // the pool: all of it now, so nothing is allocated or freed while the range is in use
+    chunk_ = (chunkBytes + granularity_ - 1) / granularity_ * granularity_;
+    VkMemoryRequirements chunkRequirements{chunk_, granularity_, requirements.memoryTypeBits};
+    VmaAllocationCreateInfo create{};
+    create.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    create.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    for (size_t i = 0; i < poolBytes / chunk_; i++) {
+        VmaAllocation allocation;
+        result = vmaAllocateMemory(owner_->allocator, &chunkRequirements, &create, &allocation, nullptr);
+        if (result != VK_SUCCESS) { release(); return result; }
+        free_.push_back(static_cast<uint32_t>(chunks_.size()));
+        chunks_.push_back(allocation);
+    }
+    std::reverse(free_.begin(), free_.end());
     return VK_SUCCESS;
 }
 
@@ -101,41 +117,64 @@ VkResult VulkanBuffer::bindSparse(const VkSparseMemoryBind* binds, uint32_t coun
     return result;
 }
 
-VkResult VulkanBuffer::bindPages(uint64_t offset, uint64_t size)
+VkResult VulkanBuffer::remap(const Ranges& unmap, const Ranges& map)
 {
-    if (!sparse_ || offset % granularity_ || size == 0 || offset + size > size_) return VK_ERROR_VALIDATION_FAILED_EXT;
-    size = (size + granularity_ - 1) / granularity_ * granularity_;
-    auto next = pages_.lower_bound(offset);
-    if ((next != pages_.end() && next->first < offset + size) ||
-        (next != pages_.begin() && std::prev(next)->first + std::prev(next)->second.first > offset)) return VK_ERROR_VALIDATION_FAILED_EXT;
-    VkMemoryRequirements requirements{size, granularity_, sparseTypeBits_};
-    VmaAllocationCreateInfo create{};
-    create.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    VmaAllocation allocation;
-    VmaAllocationInfo info;
-    VkResult result = vmaAllocateMemory(owner_->allocator, &requirements, &create, &allocation, &info);
-    if (result != VK_SUCCESS) return result;
-    VkSparseMemoryBind bind{offset, size, info.deviceMemory, info.offset, 0};
-    result = bindSparse(&bind, 1);
-    if (result != VK_SUCCESS) { vmaFreeMemory(owner_->allocator, allocation); return result; }
-    pages_[offset] = {size, allocation};
-    return VK_SUCCESS;
-}
-
-VkResult VulkanBuffer::unbindPages(uint64_t offset, uint64_t size)
-{
-    // unbinds every bound range inside [offset, offset + size)
+    if (!sparse_) return VK_ERROR_VALIDATION_FAILED_EXT;
     std::vector<VkSparseMemoryBind> binds;
-    std::vector<VmaAllocation> freed;
-    for (auto it = pages_.lower_bound(offset); it != pages_.end() && it->first + it->second.first <= offset + size;) {
-        binds.push_back({it->first, it->second.first, VK_NULL_HANDLE, 0, 0});
-        freed.push_back(it->second.second);
-        it = pages_.erase(it);
+    std::vector<uint32_t> released;
+    // unmap: every mapped range that starts inside one of the given ranges
+    for (const auto& [offset, size] : unmap) {
+        for (auto it = pages_.lower_bound(offset); it != pages_.end() && it->first < offset + size;) {
+            for (size_t i = 0; i < it->second.second.size(); i++) {
+                const uint64_t at = i * chunk_;
+                binds.push_back({it->first + at, std::min(chunk_, it->second.first - at), VK_NULL_HANDLE, 0, 0});
+                released.push_back(it->second.second[i]);
+            }
+            it = pages_.erase(it);
+        }
+    }
+    free_.insert(free_.end(), released.begin(), released.end());
+    const size_t unbinds = binds.size();
+    // map: chunks from the pool, granularity-aligned, not overlapping a mapped range
+    std::vector<std::pair<uint64_t, std::pair<uint64_t, std::vector<uint32_t>>>> added;
+    auto fail = [&](VkResult error) {
+        // drop the maps made so far, but carry out the unmaps: their chunks are already back in the pool
+        for (auto& a : added) { pages_.erase(a.first); free_.insert(free_.end(), a.second.second.begin(), a.second.second.end()); }
+        binds.resize(unbinds);
+        if (!binds.empty()) bindSparse(binds.data(), static_cast<uint32_t>(binds.size()));
+        return error;
+    };
+    for (auto [offset, size] : map) {
+        size = (size + granularity_ - 1) / granularity_ * granularity_;
+        auto next = pages_.lower_bound(offset);
+        const bool overlaps = (next != pages_.end() && next->first < offset + size) ||
+                              (next != pages_.begin() && std::prev(next)->first + std::prev(next)->second.first > offset);
+        if (offset % granularity_ || size == 0 || offset + size > size_ || overlaps) return fail(VK_ERROR_VALIDATION_FAILED_EXT);
+        const size_t need = (size + chunk_ - 1) / chunk_;
+        if (need > free_.size()) return fail(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        std::vector<uint32_t> taken(free_.end() - need, free_.end());
+        free_.resize(free_.size() - need);
+        for (size_t i = 0; i < need; i++) {
+            VmaAllocationInfo info;
+            vmaGetAllocationInfo(owner_->allocator, chunks_[taken[i]], &info);
+            const uint64_t at = i * chunk_;
+            binds.push_back({offset + at, std::min(chunk_, size - at), info.deviceMemory, info.offset, 0});
+        }
+        pages_[offset] = {size, taken};
+        added.push_back({offset, {size, taken}});
     }
     if (binds.empty()) return VK_SUCCESS;
-    VkResult result = bindSparse(binds.data(), static_cast<uint32_t>(binds.size()));
-    for (VmaAllocation allocation : freed) vmaFreeMemory(owner_->allocator, allocation);
-    return result;
+    // binds in one call aren't applied in a guaranteed order, so an unmap of addresses that are mapped again goes first, alone
+    bool reused = false;
+    for (size_t i = 0; i < unbinds && !reused; i++)
+        for (size_t j = unbinds; j < binds.size() && !reused; j++)
+            reused = binds[i].resourceOffset < binds[j].resourceOffset + binds[j].size && binds[j].resourceOffset < binds[i].resourceOffset + binds[i].size;
+    if (reused) {
+        VkResult result = bindSparse(binds.data(), static_cast<uint32_t>(unbinds));
+        if (result != VK_SUCCESS) return result;
+        return bindSparse(binds.data() + unbinds, static_cast<uint32_t>(binds.size() - unbinds));
+    }
+    return bindSparse(binds.data(), static_cast<uint32_t>(binds.size()));
 }
 
 size_t VulkanBuffer::residentBytes() const
@@ -236,7 +275,9 @@ void VulkanBuffer::release()
     {
         owner_->flush();
         owner_->device_table.vkDestroyBuffer(owner_->device, buffer_, nullptr);
-        for (auto& page : pages_) vmaFreeMemory(owner_->allocator, page.second.second);
+        for (VmaAllocation chunk : chunks_) vmaFreeMemory(owner_->allocator, chunk);
+        chunks_.clear();
+        free_.clear();
         pages_.clear();
         buffer_ = VK_NULL_HANDLE;
         return;

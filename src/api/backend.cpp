@@ -96,15 +96,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         globalVulkanAllocator.resetPeakStats(static_cast<c10::DeviceIndex>(device_index));
     });
 
-    // Experimental: a reserved range of device addresses, as a uint8 tensor with no memory behind it. _vm_map backs a
-    // byte range of it with device memory, _vm_unmap releases that memory (its contents are lost); reads of unmapped
-    // bytes return 0 and writes to them are dropped. Tensors placed in it (storage slices) keep their addresses.
-    m.def("_vm_reserve", [](int64_t device_index, int64_t nbytes) -> at::Tensor {
+    // Experimental: a reserved range of device addresses, as a uint8 tensor, with a pool of pool_bytes of device memory
+    // allocated up front in chunk_bytes chunks. _vm_remap(range, unmap, map) returns the memory behind the (offset, size)
+    // ranges in unmap to the pool and backs those in map with pool memory, in one bind; contents of unmapped bytes are
+    // lost, reads of them return 0 and writes are dropped. Tensors placed in the range (storage slices) keep their addresses.
+    m.def("_vm_reserve", [](int64_t device_index, int64_t nbytes, int64_t pool_bytes, int64_t chunk_bytes) -> at::Tensor {
         DeviceContext* device = VulkanContext::Instance().GetDeviceContext(static_cast<c10::DeviceIndex>(device_index));
         auto buffer = std::make_unique<VulkanBuffer>(device);
-        VkResult result = buffer->createSparse(static_cast<size_t>(nbytes));
-        TORCH_CHECK(result == VK_SUCCESS, "torchvulkan: cannot reserve ", nbytes, " bytes of device addresses on '", device->properties.deviceName,
-                    "' (VkResult ", result, ")");
+        VkResult result = buffer->createSparse(static_cast<size_t>(nbytes), static_cast<size_t>(pool_bytes), static_cast<size_t>(chunk_bytes));
+        TORCH_CHECK(result == VK_SUCCESS, "torchvulkan: cannot reserve ", nbytes, " bytes of device addresses with a ", pool_bytes,
+                    "-byte pool on '", device->properties.deviceName, "' (VkResult ", result, ")");
         c10::Device where(c10::DeviceType::PrivateUse1, static_cast<c10::DeviceIndex>(device_index));
         VulkanBuffer* raw = buffer.release();
         auto storage = c10::make_intrusive<c10::StorageImpl>(c10::StorageImpl::use_byte_size_t(), static_cast<size_t>(nbytes),
@@ -122,18 +123,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         return buffer;
     };
 
-    m.def("_vm_map", [sparse_of](const at::Tensor& range, int64_t offset, int64_t nbytes) {
-        VkResult result = sparse_of(range)->bindPages(static_cast<uint64_t>(offset), static_cast<uint64_t>(nbytes));
-        TORCH_CHECK(result == VK_SUCCESS, "torchvulkan: cannot map ", nbytes, " bytes at ", offset, " (VkResult ", result, ")");
-    }, py::call_guard<py::gil_scoped_release>());
-
-    m.def("_vm_unmap", [sparse_of](const at::Tensor& range, int64_t offset, int64_t nbytes) {
-        VkResult result = sparse_of(range)->unbindPages(static_cast<uint64_t>(offset), static_cast<uint64_t>(nbytes));
-        TORCH_CHECK(result == VK_SUCCESS, "torchvulkan: cannot unmap ", nbytes, " bytes at ", offset, " (VkResult ", result, ")");
+    m.def("_vm_remap", [sparse_of](const at::Tensor& range, const VulkanBuffer::Ranges& unmap, const VulkanBuffer::Ranges& map) {
+        VkResult result = sparse_of(range)->remap(unmap, map);
+        TORCH_CHECK(result != VK_ERROR_OUT_OF_DEVICE_MEMORY, "torchvulkan: the range's memory pool is used up");
+        TORCH_CHECK(result == VK_SUCCESS, "torchvulkan: remap failed (VkResult ", result, ")");
     }, py::call_guard<py::gil_scoped_release>());
 
     m.def("_vm_granularity", [sparse_of](const at::Tensor& range) -> int64_t { return static_cast<int64_t>(sparse_of(range)->pageGranularity()); });
     m.def("_vm_resident", [sparse_of](const at::Tensor& range) -> int64_t { return static_cast<int64_t>(sparse_of(range)->residentBytes()); });
+    m.def("_vm_pool_free", [sparse_of](const at::Tensor& range) -> int64_t { return static_cast<int64_t>(sparse_of(range)->poolFreeBytes()); });
 
     m.def("_record_storage_slice_deleter", [](const at::Tensor& slice) {
         storage_slice_deleter() = slice.storage().data_ptr().get_deleter();

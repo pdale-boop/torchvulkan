@@ -26,13 +26,15 @@ public:
 
     VkResult createBuffer(size_t size, MemoryUsage usage);
     VkResult importHostPointer(void* ptr, size_t count);
-    // a reserved range of device addresses with no memory behind it yet (a sparse buffer); bindPages backs parts of it
-    VkResult createSparse(size_t size);
-    VkResult bindPages(uint64_t offset, uint64_t size);
-    VkResult unbindPages(uint64_t offset, uint64_t size);
+    // A reserved range of device addresses (a sparse buffer) plus a pool of device memory allocated once, in chunks.
+    // remap() returns the chunks behind some ranges to the pool and backs other ranges with chunks from it, in one bind.
+    VkResult createSparse(size_t size, size_t poolBytes, size_t chunkBytes);
+    using Ranges = std::vector<std::pair<uint64_t, uint64_t>>; // (offset, size)
+    VkResult remap(const Ranges& unmap, const Ranges& map);
     bool sparse() const { return sparse_; }
     uint64_t pageGranularity() const { return granularity_; }
     size_t residentBytes() const;
+    size_t poolFreeBytes() const { return free_.size() * chunk_; }
 
     void* data() { return mappedData_; }
     size_t size() const { return size_; }
@@ -72,8 +74,10 @@ private:
     uint64_t hostOffset_ = 0;
     bool sparse_ = false;
     uint64_t granularity_ = 0;
-    uint32_t sparseTypeBits_ = 0;
-    std::map<uint64_t, std::pair<uint64_t, VmaAllocation>> pages_; // offset -> (size, memory) of each bound range
+    uint64_t chunk_ = 0;
+    std::vector<VmaAllocation> chunks_;
+    std::vector<uint32_t> free_;
+    std::map<uint64_t, std::pair<uint64_t, std::vector<uint32_t>>> pages_; // offset -> (size, chunks) of each mapped range
     VkResult bindSparse(const VkSparseMemoryBind* binds, uint32_t count);
 };
 
